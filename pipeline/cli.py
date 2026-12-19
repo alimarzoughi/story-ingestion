@@ -227,7 +227,8 @@ def cmd_run(args) -> int:
     llm = _llm(settings)
     sources = load_sources(args.sources)
     sync_sources(db, sources)
-    run_ingest(db, settings, sources)
+    run_ingest(db, settings, sources)  # needs no model: new articles wait as pending if the check below fails
+    llm.check_models(settings.enrich_model, settings.verify_model)
     run_enrich(db, llm, settings)
     run_assign(db, llm, settings, _source_leaning(db))
     try:

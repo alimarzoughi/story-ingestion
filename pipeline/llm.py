@@ -8,6 +8,9 @@ from typing import Any
 
 from .config import Settings
 
+# client errors that a retry cannot fix (bad request, auth, model gone): fail at once instead of sleeping
+NO_RETRY_STATUS = {400, 401, 403, 404}
+
 
 class LLM:
     def __init__(self, settings: Settings) -> None:
@@ -21,7 +24,19 @@ class LLM:
         self.calls: dict[str, int] = {}
         self.tokens: dict[str, int] = {"input": 0, "output": 0}
         self.tokens_by_model: dict[str, dict[str, int]] = {}
-        self._warned_fallback = False
+
+    def check_models(self, *models: str) -> None:
+        """Stop the run when a configured model no longer exists. gpt-5-nano and gpt-5-mini were shut down on
+        2026-12-11; every run after that spent its 25 minutes retrying 404s and was cancelled, which GitHub does not
+        report as a failure. A failed run is red and emails the owner."""
+        for model in dict.fromkeys(m for m in models if m):
+            try:
+                self.client.models.retrieve(model)
+            except Exception as exc:
+                if getattr(exc, "status_code", None) == 404:
+                    raise SystemExit(f"[llm] model {model} is not available: {str(exc)[:200]}\n"
+                                     "Set OPENAI_ENRICH_MODEL / OPENAI_VERIFY_MODEL to a current model.")
+                raise
 
     def _count(self, kind: str, usage: Any, model: str | None = None) -> None:
         with self._lock:
@@ -50,23 +65,21 @@ class LLM:
 
     def structured(self, *, kind: str, model: str, system: str, user: str, schema: dict, schema_name: str,
                    max_output_tokens: int = 1200) -> dict:
-        """Structured-output call. If the verify-tier model fails after retries, the configured fallback
-        (OPENAI_VERIFY_FALLBACK_MODEL, default gpt-5-mini) is tried once so a new model cannot stall the feed."""
-        try:
-            return self._structured(kind=kind, model=model, system=system, user=user, schema=schema,
-                                    schema_name=schema_name, max_output_tokens=max_output_tokens)
-        except Exception as exc:
-            fallback = self.settings.verify_fallback_model
-            if not fallback or model == fallback or model != self.settings.verify_model:
-                raise
-            if not self._warned_fallback:
-                print(f"[llm] {model} failed ({str(exc)[:160]}); falling back to {fallback}")
-                self._warned_fallback = True
-            return self._structured(kind=kind, model=fallback, system=system, user=user, schema=schema,
-                                    schema_name=schema_name, max_output_tokens=max_output_tokens)
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                return self._send(kind, model, system, user, schema, schema_name, max_output_tokens)
+            except json.JSONDecodeError as exc:
+                last = exc
+            except Exception as exc:  # rate limits etc. (the SDK already retried transport errors)
+                if getattr(exc, "status_code", None) in NO_RETRY_STATUS:
+                    raise RuntimeError(f"{kind} failed: {exc}") from exc
+                last = exc
+                time.sleep(2.0 * (attempt + 1))
+        raise RuntimeError(f"{kind} failed: {last}")
 
-    def _structured(self, *, kind: str, model: str, system: str, user: str, schema: dict, schema_name: str,
-                    max_output_tokens: int = 1200) -> dict:
+    def _send(self, kind: str, model: str, system: str, user: str, schema: dict, schema_name: str,
+              max_output_tokens: int) -> dict:
         effort = self.reasoning_effort_for(model)
         if effort and effort not in ("minimal", "none"):
             # reasoning tokens count toward max_completion_tokens; headroom is free (billed on actual usage)
@@ -81,22 +94,12 @@ class LLM:
             kwargs["reasoning_effort"] = effort
         elif not model.startswith(("gpt-5", "gpt-6")):
             kwargs["temperature"] = 0
-        last: Exception | None = None
-        for attempt in range(3):
-            try:
-                resp = self.client.chat.completions.create(**kwargs)
-                self._count(kind, getattr(resp, "usage", None), model)
-                choice = resp.choices[0]
-                content = choice.message.content or ""
-                if choice.finish_reason == "length":
-                    raise RuntimeError("response truncated (max_completion_tokens)")
-                return json.loads(content)
-            except json.JSONDecodeError as exc:
-                last = exc
-            except Exception as exc:  # rate limits etc. (SDK already retried transport errors)
-                last = exc
-                time.sleep(2.0 * (attempt + 1))
-        raise RuntimeError(f"{kind} failed: {last}")
+        resp = self.client.chat.completions.create(**kwargs)
+        self._count(kind, getattr(resp, "usage", None), model)
+        choice = resp.choices[0]
+        if choice.finish_reason == "length":
+            raise RuntimeError("response truncated (max_completion_tokens)")
+        return json.loads(choice.message.content or "")
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:

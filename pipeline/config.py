@@ -30,13 +30,14 @@ class Settings:
     supabase_url: str
     supabase_key: str
     openai_api_key: str | None
-    enrich_model: str = "gpt-5-nano"
-    verify_model: str = "gpt-5-mini"
+    # gpt-5-nano / gpt-5-mini were shut down 2026-12-11. Luna for both, chosen 2026-12-18 on local/eval tests:
+    # cheapest that held up (tagging ≈ $0.0005/article; matching scored best on the gold set, ahead of claude-haiku-5-5)
+    enrich_model: str = "gpt-6-luna"
+    verify_model: str = "gpt-6-luna"        # verifier, merge, titles
     embed_model: str = "text-embedding-3-small"
     embed_dims: int = 768
     reasoning_effort: str | None = None          # gpt-5* models ('minimal' by default)
-    verify_reasoning_effort: str | None = None   # gpt-6* models (default 'low'; gpt-6 has no 'minimal')
-    verify_fallback_model: str | None = "gpt-5-mini"  # used if the verify model errors after retries
+    verify_reasoning_effort: str | None = None   # every gpt-6* model, enrich too (default 'low'; gpt-6 has no 'minimal')
     prompt_version: str = "2026-11-21.2"  # main-point summaries, scraped-text check, plausible dates
     # ingest
     fetch_concurrency: int = 8
@@ -75,7 +76,7 @@ class Settings:
         key = _env("SUPABASE_SECRET_KEY") or _env("SUPABASE_SERVICE_ROLE_KEY") or _env("SUPABASE_KEY") or ""
         if require_db and not (url and key):
             raise RuntimeError("SUPABASE_URL and SUPABASE_SECRET_KEY must be set")
-        enrich_model = _env("OPENAI_ENRICH_MODEL", "gpt-5-nano")
+        enrich_model = _env("OPENAI_ENRICH_MODEL", "gpt-6-luna")
         effort = _env("OPENAI_REASONING_EFFORT")
         if effort is None and enrich_model.startswith("gpt-5"):
             effort = "minimal"
@@ -84,12 +85,11 @@ class Settings:
             supabase_key=key,
             openai_api_key=_env("OPENAI_API_KEY"),
             enrich_model=enrich_model,
-            verify_model=_env("OPENAI_VERIFY_MODEL", "gpt-5-mini"),
+            verify_model=_env("OPENAI_VERIFY_MODEL", "gpt-6-luna"),
             embed_model=_env("OPENAI_EMBED_MODEL", "text-embedding-3-small"),
             embed_dims=int(_env("OPENAI_EMBED_DIMS", "768")),
             reasoning_effort=effort,
             verify_reasoning_effort=_env("OPENAI_VERIFY_REASONING_EFFORT"),
-            verify_fallback_model=_env("OPENAI_VERIFY_FALLBACK_MODEL", "gpt-5-mini"),
             fetch_concurrency=int(_env("FETCH_CONCURRENCY", "8")),
             feed_max_age_hours=int(_env("FEED_MAX_AGE_HOURS", "72")),
             fetch_impersonate=_env("FETCH_IMPERSONATE", "chrome"),
